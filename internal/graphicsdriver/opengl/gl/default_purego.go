@@ -81,6 +81,9 @@ type defaultContext struct {
 
 	isES bool
 
+	// customGetProc, when non-nil, is queried before the platform loader in LoadFunctions.
+	customGetProc func(string) uintptr
+
 	// syscallArgs holds the arguments of a purego.SyscallN call. purego.SyscallN lets its
 	// variadic slice escape, so reusing an array owned by defaultContext keeps GL calls from
 	// allocating. OpenGL calls are serialized on one thread.
@@ -176,6 +179,11 @@ func boolToInt(b bool) int {
 
 func (c *defaultContext) IsES() bool {
 	return c.isES
+}
+
+// SetProcAddressFunc sets an optional function-address resolver queried before the platform loader.
+func (c *defaultContext) SetProcAddressFunc(fn func(string) uintptr) {
+	c.customGetProc = fn
 }
 
 func (c *defaultContext) ActiveTexture(texture uint32) {

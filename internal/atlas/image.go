@@ -765,6 +765,14 @@ func DisposeSurface(surface graphicsdriver.Surface) {
 	defer backendsM.Unlock()
 
 	if !inFrame {
+		if !inited.Load() {
+			// Before the first BeginFrame, no atlas backends or screen images exist yet, so
+			// surface disposal has no ordering dependency on deferred image operations (which
+			// cannot run until initialize() sets atlas sizes). Enqueue directly so
+			// DrainDisposals can flush it safely before initialization.
+			graphicscommand.DisposeSurface(surface)
+			return
+		}
 		appendDeferred(func() {
 			graphicscommand.DisposeSurface(surface)
 		})
@@ -1103,6 +1111,33 @@ func BeginFrame(graphicsDriver graphicsdriver.Graphics) error {
 	compactPages(recent.Now())
 
 	return nil
+}
+
+// DrainDisposals flushes deferred disposals and queued commands synchronously on the render thread
+// without running a full Trim or advancing the idle clock. Must be called outside a frame.
+//
+// Unlike DrainForTrim, DrainDisposals also runs before the first BeginFrame (when !inited.Load()),
+// because a surface created by host.NewSurface (e.g. a Vulkan VkSurfaceKHR) may be disposed before
+// any frame is drawn.
+func DrainDisposals(graphicsDriver graphicsdriver.Graphics) error {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if inFrame {
+		panic("atlas: inFrame must be false in DrainDisposals")
+	}
+	if graphicsDriver == nil {
+		return nil
+	}
+	if inited.Load() {
+		flushDeferred()
+		for _, b := range theBackends {
+			b.sourceInThisFrame = false
+		}
+	}
+	err := graphicscommand.FlushCommands(graphicsDriver, graphicsdriver.FlushModeIntermediate)
+	graphicscommand.Sync()
+	return errors.Join(err, graphicscommand.DrainAsyncErr())
 }
 
 // DrainForTrim flushes any deferred work and queued commands synchronously before Trim advances

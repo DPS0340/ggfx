@@ -223,6 +223,22 @@ func Flush(present bool) error {
 	return nil
 }
 
+// DrainDisposals flushes queued disposals synchronously on the render thread without running Trim
+// or advancing the frame clock. Must be called outside a frame.
+func DrainDisposals() error {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+
+	if state.Load() != stateRunning {
+		return nil
+	}
+	err := atlas.DrainDisposals(driver)
+	if err != nil {
+		setError(err)
+	}
+	return err
+}
+
 // Trim releases cached resources that age by frame count (mipmap levels, registered frame sweepers
 // such as vector stencil caches, atlas pages, command-queue staging buffers, and upload byte pools)
 // as if a long idle had elapsed. Must be called outside a frame.

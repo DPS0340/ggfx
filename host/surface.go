@@ -135,7 +135,7 @@ func (s *Surface) FramebufferSize() (width, height int, ok bool) {
 	return s.surface.FramebufferSize()
 }
 
-// WindowState is what a surface's window is doing, which decides how Metal presents to it.
+// WindowState is what a surface's window is doing, which decides how graphics drivers present to it.
 type WindowState struct {
 	// LiveResizing is set while the user resizes the window, as NSView's inLiveResize reports it.
 	// Metal then sizes its layer and presents on the main thread, through [Options.MainThread], so
@@ -146,15 +146,17 @@ type WindowState struct {
 	// display directly rather than in step with Core Animation transactions.
 	Fullscreen bool
 
-	// Hidden is set while the window is not shown: ordered out or minimized, not merely covered,
-	// which a window switcher still shows. Metal then lets go of the drawables it keeps for the
-	// window, and the first frame after draws it whole.
+	// Hidden is set while the window is not shown: ordered out, minimized, or unmapped, not merely
+	// covered, which a window switcher still shows. Metal then lets go of the drawables it keeps
+	// for the window (the first frame after draws it whole), Zig Vulkan skips swapchain acquire
+	// and present, and OpenGL skips presenting the surface.
 	Hidden bool
 }
 
 // SetWindowState tells s what its window is doing. A window system sets it before each frame
 // drawn to s, on the goroutine that begins the frame; a surface whose state was never set is a
-// window at rest. Only Metal asks.
+// window at rest. Metal, Zig Vulkan, and OpenGL honor Hidden; Metal also honors LiveResizing and
+// Fullscreen.
 func (s *Surface) SetWindowState(state WindowState) {
 	s.surface.SetWindowState(state.LiveResizing, state.Fullscreen, state.Hidden)
 }
@@ -182,4 +184,19 @@ func (s *Surface) Dispose() {
 		s.screen = nil
 	}
 	s.surface.Dispose()
+}
+
+// DisposeSync deallocates the screen, releases s, and waits until GPU surface disposal has
+// completed on the render thread before returning. It must be called outside a frame (panics
+// between [BeginFrame] and [Frame.End]) and does not invoke [Options.MainThread], making it safe
+// as a teardown barrier before destroying a native window or surface (such as a Wayland
+// wl_surface or EGLSurface).
+//
+// In [Options.SingleThread] mode, DisposeSync must be called on the renderer's thread.
+func (s *Surface) DisposeSync() error {
+	if s.screen != nil {
+		bridge.Image[*ggfx.Image]().ClearPending(s.screen)
+		s.screen = nil
+	}
+	return s.surface.DisposeSync()
 }

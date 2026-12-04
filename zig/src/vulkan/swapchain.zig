@@ -20,6 +20,7 @@ pub const SwapchainImage = struct {
 pub const Surface = struct {
     vk_surface: vk.SurfaceKHR,
     transparent: bool,
+    is_wayland: bool,
     window_state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     swapchain: vk.SwapchainKHR = .null_handle,
@@ -63,7 +64,8 @@ pub const Surface = struct {
         };
 
         var vk_surface: vk.SurfaceKHR = .null_handle;
-        switch (@as(abi.SurfaceKind, @enumFromInt(desc.kind))) {
+        const kind: abi.SurfaceKind = @enumFromInt(desc.kind);
+        switch (kind) {
             .x11 => {
                 const create_xlib = inst.disp.vkCreateXlibSurfaceKHR orelse {
                     diag.set("vulkan: VK_KHR_xlib_surface is not available");
@@ -152,6 +154,7 @@ pub const Surface = struct {
         surf.* = .{
             .vk_surface = vk_surface,
             .transparent = transparent,
+            .is_wayland = (kind == .wayland),
             .format = chosen_fmt,
         };
 
@@ -240,8 +243,9 @@ pub const Surface = struct {
         }
 
         const fmt = try pickSurfaceFormat(gpa, inst, dev, self.vk_surface, diag);
+        const present_mode = pickPresentMode(gpa, inst, dev, self.vk_surface, self.is_wayland);
 
-        var min_img_count = @max(scaps.minImageCount, 2);
+        var min_img_count = @max(scaps.minImageCount, if (present_mode == .mailbox_khr) @as(u32, 3) else @as(u32, 2));
         if (scaps.maxImageCount > 0) {
             min_img_count = @min(min_img_count, scaps.maxImageCount);
         }
@@ -276,7 +280,7 @@ pub const Surface = struct {
             .imageSharingMode = .exclusive,
             .preTransform = pre_transform,
             .compositeAlpha = composite_alpha,
-            .presentMode = .fifo_khr,
+            .presentMode = present_mode,
             .clipped = vk.TRUE,
             .oldSwapchain = old_sc,
         };
@@ -301,6 +305,7 @@ pub const Surface = struct {
         self.suboptimal = false;
         self.needs_recreate = false;
         self.cleared = false;
+        self.drawn = false;
 
         var img_count: u32 = 0;
         try loader_mod.check(
@@ -369,7 +374,8 @@ pub const Surface = struct {
         return true;
     }
 
-    /// Lazily acquires the next swapchain image for drawing. Returns false when hidden or zero-extent.
+    /// Lazily acquires the next swapchain image for drawing. Returns false when hidden,
+    /// zero-extent, or acquire times out / is not ready.
     pub fn acquireNextImage(
         self: *Surface,
         gpa: Allocator,
@@ -391,11 +397,12 @@ pub const Surface = struct {
 
         const acquire_fn = dev.disp.vkAcquireNextImageKHR orelse return error.Unsupported;
         const sem = self.acquire_sems[frame_slot];
+        const acquire_timeout_ns: u64 = 50 * std.time.ns_per_ms;
 
         var attempt: u32 = 0;
         while (attempt < 2) : (attempt += 1) {
             var img_idx: u32 = 0;
-            const res = acquire_fn(dev.handle, self.swapchain, std.math.maxInt(u64), sem, .null_handle, &img_idx);
+            const res = acquire_fn(dev.handle, self.swapchain, acquire_timeout_ns, sem, .null_handle, &img_idx);
             switch (res) {
                 .success => {
                     self.acquired_index = img_idx;
@@ -409,6 +416,11 @@ pub const Surface = struct {
                     self.acquire_wait_pending = true;
                     self.suboptimal = true;
                     return true;
+                },
+                .timeout, .not_ready => {
+                    // Per Vulkan VUID-07783, sem is not signaled on timeout/not_ready.
+                    // Leave acquired_index and acquire_wait_pending untouched and skip drawing.
+                    return false;
                 },
                 .error_out_of_date_khr => {
                     if (attempt == 0) {
@@ -510,6 +522,30 @@ pub const Surface = struct {
         gpa.destroy(self);
     }
 };
+
+fn pickPresentMode(
+    gpa: Allocator,
+    inst: *const instance_mod.Instance,
+    dev: *const device_mod.Device,
+    vk_surface: vk.SurfaceKHR,
+    is_wayland: bool,
+) vk.PresentModeKHR {
+    if (!is_wayland) return .fifo_khr;
+    const get_modes = inst.disp.vkGetPhysicalDeviceSurfacePresentModesKHR orelse return .fifo_khr;
+    var count: u32 = 0;
+    if (get_modes(dev.phys, vk_surface, &count, null) != .success or count == 0) {
+        return .fifo_khr;
+    }
+    const modes = gpa.alloc(vk.PresentModeKHR, count) catch return .fifo_khr;
+    defer gpa.free(modes);
+    if (get_modes(dev.phys, vk_surface, &count, modes.ptr) != .success) {
+        return .fifo_khr;
+    }
+    for (modes[0..count]) |mode| {
+        if (mode == .mailbox_khr) return .mailbox_khr;
+    }
+    return .fifo_khr;
+}
 
 fn pickSurfaceFormat(
     gpa: Allocator,

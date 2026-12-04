@@ -625,3 +625,136 @@ func TestReadPixelsLifecycleSubprocess(t *testing.T) {
 	expectPanic("At after Terminate", func() { _ = img.At(0, 0) })
 	expectPanic("ReadPixels after Terminate", func() { img.ReadPixels(buf) })
 }
+
+type noopGLPresenter struct{}
+
+func (noopGLPresenter) MakeContextCurrent() error { return nil }
+func (noopGLPresenter) SwapInterval(int) error    { return nil }
+func (noopGLPresenter) SwapBuffers() error        { return nil }
+
+// TestDisposeSync verifies host.Surface.DisposeSync across lifecycle states:
+// before the first BeginFrame (including OpenGL before SetGLContext/Initialize),
+// panicking when called inside a frame, normal post-frame disposal, and SingleThread mode.
+func TestDisposeSync(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestDisposeSyncBeforeFirstFrameSubprocess")
+	runSubprocess(t, "lifecycle", "TestDisposeSyncSingleThreadSubprocess")
+}
+
+func TestDisposeSyncBeforeFirstFrameSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	// Use OpenGL so host.NewSurface works headlessly with a mock GLPresenter and also exercises
+	// the OpenGL End() initialized guard before SetGLContext / Initialize.
+	if err := host.Init(&host.Options{GraphicsLibrary: host.GraphicsLibraryOpenGL}); err != nil {
+		t.Skipf("OpenGL driver unavailable: %v", err)
+	}
+	defer host.Terminate()
+
+	// Queue a pre-init image draw to verify DisposeSync before the first BeginFrame does not
+	// prematurely flush uninitialized deferred image operations.
+	img := ggfx.NewImage(8, 8)
+	defer img.Deallocate()
+	want := color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xff}
+	img.Fill(want)
+
+	// 1. Create and DisposeSync a surface BEFORE SetGLContext and BEFORE the first BeginFrame.
+	s1, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		t.Fatalf("NewSurface before BeginFrame: %v", err)
+	}
+	if err := s1.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync before first BeginFrame: %v", err)
+	}
+
+	// 2. Now set GL context and verify normal rendering + pre-init Fill still work.
+	if err := setupGLContextIfNeeded(); err != nil {
+		t.Fatalf("setupGLContextIfNeeded: %v", err)
+	}
+	s2, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		t.Fatalf("NewSurface after SetGLContext: %v", err)
+	}
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	_ = f.Screen(s2, 32, 32)
+
+	// 3. Calling DisposeSync inside a frame must panic.
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("DisposeSync inside frame: expected panic, got none")
+			}
+			if !strings.Contains(fmt.Sprint(r), "inFrame must be false in DrainDisposals") {
+				t.Fatalf("DisposeSync inside frame: unexpected panic %q", fmt.Sprint(r))
+			}
+		}()
+		_ = s2.DisposeSync()
+	}()
+
+	if err := f.End(); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	if err := s2.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync after End: %v", err)
+	}
+
+	// Verify the pre-init deferred Fill survived and rendered cleanly.
+	if got := img.At(2, 2).(color.RGBA); got != want {
+		t.Fatalf("pre-init Fill pixel = %v, want %v", got, want)
+	}
+}
+
+func TestDisposeSyncSingleThreadSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := host.Init(&host.Options{
+		GraphicsLibrary: host.GraphicsLibraryOpenGL,
+		SingleThread:    true,
+	}); err != nil {
+		t.Skipf("OpenGL driver unavailable: %v", err)
+	}
+	defer host.Terminate()
+
+	// DisposeSync before first BeginFrame in SingleThread mode.
+	s1, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		t.Fatalf("NewSurface(SingleThread) before BeginFrame: %v", err)
+	}
+	if err := s1.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync(SingleThread) before BeginFrame: %v", err)
+	}
+
+	if err := setupGLContextIfNeeded(); err != nil {
+		t.Fatalf("setupGLContextIfNeeded: %v", err)
+	}
+	s2, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		t.Fatalf("NewSurface(SingleThread): %v", err)
+	}
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame(SingleThread): %v", err)
+	}
+	scr := f.Screen(s2, 16, 16)
+	scr.Fill(color.RGBA{R: 0xff, A: 0xff})
+	if err := f.End(); err != nil {
+		t.Fatalf("End(SingleThread): %v", err)
+	}
+	if err := s2.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync(SingleThread) after End: %v", err)
+	}
+}

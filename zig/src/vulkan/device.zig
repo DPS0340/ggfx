@@ -36,6 +36,18 @@ fn scoreDeviceType(dev_type: vk.PhysicalDeviceType, low_power: bool) u32 {
     };
 }
 
+fn isBetterPhysicalDevice(
+    has_best: bool,
+    best_has_swapchain: bool,
+    best_score: u32,
+    cand_has_swapchain: bool,
+    cand_score: u32,
+) bool {
+    if (!has_best) return true;
+    if (cand_has_swapchain != best_has_swapchain) return cand_has_swapchain;
+    return cand_score > best_score;
+}
+
 fn findGraphicsQueueFamily(
     gpa: Allocator,
     inst: *const instance_mod.Instance,
@@ -124,17 +136,20 @@ pub const Device = struct {
         var best_qf: u32 = 0;
         var best_score: u32 = 0;
         var best_props: vk.PhysicalDeviceProperties = undefined;
+        var best_has_swapchain: bool = false;
 
         for (phys_devs[0..dev_count]) |phys| {
             const qf = (try findGraphicsQueueFamily(gpa, inst, phys)) orelse continue;
             var props: vk.PhysicalDeviceProperties = undefined;
             inst.disp.vkGetPhysicalDeviceProperties(phys, &props);
+            const cand_has_swapchain = try hasDeviceExtension(gpa, inst, phys, ext_swapchain);
             const score = scoreDeviceType(props.deviceType, low_power);
-            if (best_phys == null or score > best_score) {
+            if (isBetterPhysicalDevice(best_phys != null, best_has_swapchain, best_score, cand_has_swapchain, score)) {
                 best_phys = phys;
                 best_qf = qf;
                 best_score = score;
                 best_props = props;
+                best_has_swapchain = cand_has_swapchain;
             }
         }
 
@@ -143,7 +158,7 @@ pub const Device = struct {
             return error.BackendUnavailable;
         }
 
-        const has_swapchain = try hasDeviceExtension(gpa, inst, best_phys, ext_swapchain);
+        const has_swapchain = best_has_swapchain;
 
         var enabled_exts: [1][*:0]const u8 = undefined;
         var enabled_ext_count: u32 = 0;
@@ -263,3 +278,18 @@ pub const Device = struct {
         }
     }
 };
+
+test "isBetterPhysicalDevice prefers swapchain-capable devices with headless fallback" {
+    const testing = std.testing;
+    // First candidate always wins.
+    try testing.expect(isBetterPhysicalDevice(false, false, 0, false, 100));
+    // Swapchain-capable lower-score device beats non-swapchain higher-score device.
+    try testing.expect(isBetterPhysicalDevice(true, false, 400, true, 100));
+    // Non-swapchain higher-score device does NOT beat swapchain-capable lower-score device.
+    try testing.expect(!isBetterPhysicalDevice(true, true, 100, false, 400));
+    // When both support swapchain, higher score wins.
+    try testing.expect(isBetterPhysicalDevice(true, true, 300, true, 400));
+    try testing.expect(!isBetterPhysicalDevice(true, true, 400, true, 300));
+    // When neither supports swapchain (headless fallback), higher score wins.
+    try testing.expect(isBetterPhysicalDevice(true, false, 100, false, 400));
+}

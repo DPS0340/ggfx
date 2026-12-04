@@ -971,7 +971,11 @@ pub const Backend = struct {
 
                 for (self.drawn_surfaces.items) |sid| {
                     const surf = self.lookupSurface(sid) orelse continue;
-                    const idx = surf.acquired_index orelse continue;
+                    const idx = surf.acquired_index orelse {
+                        surf.drawn = false;
+                        surf.cleared = false;
+                        continue;
+                    };
                     if (surf.isHidden() or surf.swapchain == .null_handle) {
                         discard_surfs.appendAssumeCapacity(surf);
                         continue;
@@ -1590,7 +1594,7 @@ pub const Backend = struct {
                 diag,
             );
             if (!ok) {
-                // Hidden or minimized window: skip draw cleanly.
+                // Hidden, minimized, zero-extent, or timed-out acquire: skip draw cleanly.
                 return;
             }
             self.acquired_in_batch = true;

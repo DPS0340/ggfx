@@ -84,9 +84,9 @@ type Options struct {
 	// a thread of the renderer's own. The browser always runs them so.
 	//
 	// In SingleThread mode every operation that executes graphics commands—including [BeginFrame],
-	// [Flush], [Trim], and [ggfx.Image] pixel reads ([ggfx.Image.At], [ggfx.Image.RGBA64At],
-	// [ggfx.Image.ReadPixels])—must be called on the renderer's thread (on desktop OpenGL, the OS
-	// thread that holds the drawing context).
+	// [Flush], [Trim], [Surface.DisposeSync], and [ggfx.Image] pixel reads ([ggfx.Image.At],
+	// [ggfx.Image.RGBA64At], [ggfx.Image.ReadPixels])—must be called on the renderer's thread (on
+	// desktop OpenGL, the OS thread that holds the drawing context).
 	SingleThread bool
 
 	// MainThread runs a function on the OS main thread and returns when it has run. Metal sets
@@ -162,7 +162,8 @@ func CurrentDriver() Driver {
 }
 
 // GLContext is an OpenGL context: the one the renderer draws in on the desktop, set with
-// [SetGLContext].
+// [SetGLContext]. If the context also implements GetProcAddress(string) uintptr, the OpenGL
+// driver queries it first when loading GL functions before falling back to the platform loader.
 type GLContext interface {
 	MakeContextCurrent() error
 }

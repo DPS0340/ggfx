@@ -26,6 +26,11 @@ type procAddressGetter struct {
 }
 
 func (p *procAddressGetter) get(name string) uintptr {
+	if p.ctx.customGetProc != nil {
+		if proc := p.ctx.customGetProc(name); proc != 0 {
+			return proc
+		}
+	}
 	proc, err := p.ctx.getProcAddress(name)
 	if err != nil {
 		p.err = fmt.Errorf("gl: %s is missing: %w", name, err)

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/color"
@@ -60,6 +61,9 @@ type Graphics struct {
 
 	// a8Supported reports whether images can be PixelFormatA8. It is decided at Initialize.
 	a8Supported bool
+
+	// initialized reports whether Initialize has succeeded and GL function pointers are loaded.
+	initialized bool
 }
 
 func newGraphics(ctx gl.Context, colorSpace color.ColorSpace) *Graphics {
@@ -84,9 +88,11 @@ func (g *Graphics) Begin() error {
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
-	// Call glFlush to prevent black flicking (especially on Android (#226) and iOS).
-	// TODO: examples/sprites worked without this. Is this really needed?
-	g.context.ctx.Flush()
+	if g.initialized {
+		// Call glFlush to prevent black flicking (especially on Android (#226) and iOS).
+		// TODO: examples/sprites worked without this. Is this really needed?
+		g.context.ctx.Flush()
+	}
 
 	if mode == graphicsdriver.FlushModePresent {
 		if err := g.present(); err != nil {
@@ -118,7 +124,7 @@ func (g *Graphics) present() (retErr error) {
 			continue
 		}
 		s.drawn = false
-		if s.presenter == nil {
+		if s.presenter == nil || s.hidden.Load() {
 			continue
 		}
 		if err := s.presenter.MakeContextCurrent(); err != nil {
@@ -151,10 +157,31 @@ func (g *Graphics) present() (retErr error) {
 	return nil
 }
 
+type glProcAddressProvider interface {
+	GetProcAddress(name string) uintptr
+}
+
+type glProcAddressSetter interface {
+	SetProcAddressFunc(func(string) uintptr)
+}
+
 // SetDrawingContext sets the context everything is drawn in. It must share objects with every
 // surface's context, and is never presented. SetDrawingContext must be called before Initialize.
+// If context also implements GetProcAddress(string) uintptr, the driver injects it into the GL
+// function loader to query before falling back to platform symbol resolution.
 func (g *Graphics) SetDrawingContext(context interface{ MakeContextCurrent() error }) {
 	g.drawingContext = context
+	ctx := g.context.ctx
+	if d, ok := ctx.(*gl.DebugContext); ok {
+		ctx = d.Context
+	}
+	if setter, ok := ctx.(glProcAddressSetter); ok {
+		if p, ok := context.(glProcAddressProvider); ok {
+			setter.SetProcAddressFunc(p.GetProcAddress)
+		} else {
+			setter.SetProcAddressFunc(nil)
+		}
+	}
 }
 
 func (g *Graphics) makeContextCurrent() error {
@@ -219,9 +246,19 @@ type Surface struct {
 	// drawn reports whether the screen image was drawn to since the previous present.
 	drawn bool
 
+	// hidden reports whether the surface's window is hidden (minimized or unmapped).
+	hidden atomic.Bool
+
 	// readFramebuffer is the framebuffer in the surface's context that the screen image is copied
 	// from. It is zero until the first copy.
 	readFramebuffer framebufferNative
+}
+
+var _ graphicsdriver.WindowStateSurface = (*Surface)(nil)
+
+// SetWindowState implements graphicsdriver.WindowStateSurface.
+func (s *Surface) SetWindowState(_, _, hidden bool) {
+	s.hidden.Store(hidden)
 }
 
 // NewSurface ignores desc.Transparent: on the desktop the GLFW framebuffer hint decides whether the
@@ -311,6 +348,7 @@ func (g *Graphics) Initialize() error {
 		return err
 	}
 	g.a8Supported = g.context.supportsTextureSwizzle()
+	g.initialized = true
 	return nil
 }
 

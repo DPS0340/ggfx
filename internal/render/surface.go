@@ -119,8 +119,8 @@ func (s *Surface) FramebufferSize() (width, height int, ok bool) {
 	return width, height, true
 }
 
-// SetWindowState tells the surface what its window is doing, for the frames after it. Only Metal
-// asks.
+// SetWindowState tells the surface what its window is doing, for the frames after it.
+// Metal, Zig Vulkan, and OpenGL honor hidden; Metal also honors liveResizing and fullscreen.
 func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 	if w, ok := s.surface.(graphicsdriver.WindowStateSurface); ok {
 		w.SetWindowState(liveResizing, fullscreen, hidden)
@@ -138,4 +138,11 @@ func (s *Surface) Dispose() {
 	}
 	atlas.DisposeSurface(s.surface)
 	s.surface = nil
+}
+
+// DisposeSync deallocates the screen, releases s, and drains disposals synchronously on the
+// render thread before returning. Must be called outside a frame.
+func (s *Surface) DisposeSync() error {
+	s.Dispose()
+	return DrainDisposals()
 }

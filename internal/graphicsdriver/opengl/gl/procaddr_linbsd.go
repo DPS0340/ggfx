@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/ebitengine/purego"
 )
@@ -27,6 +28,7 @@ import (
 var (
 	libGL   uintptr
 	libGLES uintptr
+	libEGL  uintptr
 )
 
 func (c *defaultContext) init() error {
@@ -50,10 +52,8 @@ func (c *defaultContext) init() error {
 
 	// Try OpenGL next.
 	// Usually libGL.so or libGL.so.1 is used. libGL.so.2 might exist only on NetBSD.
-	// TODO: Should "libOpenGL.so.0" [1] and "libGLX.so.0" [2] be added? These were added as of GLFW 3.3.9.
-	// [1] https://github.com/glfw/glfw/commit/55aad3c37b67f17279378db52da0a3ab81bbf26d
-	// [2] https://github.com/glfw/glfw/commit/c18851f52ec9704eb06464058a600845ec1eada1
-	for _, name := range []string{"libGL.so", "libGL.so.2", "libGL.so.1", "libGL.so.0"} {
+	// libOpenGL.so.0 / libOpenGL.so are included for pure Wayland GLVND systems without libGL.so.1.
+	for _, name := range []string{"libGL.so", "libGL.so.2", "libGL.so.1", "libGL.so.0", "libOpenGL.so.0", "libOpenGL.so"} {
 		lib, err := purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 		if err == nil {
 			libGL = lib
@@ -62,7 +62,7 @@ func (c *defaultContext) init() error {
 		errs = append(errs, fmt.Errorf("gl: Dlopen failed: name: %s: %w", name, err))
 	}
 
-	errs = append([]error{fmt.Errorf("gl: failed to load libGL.so and libGLESv2.so: ")}, errs...)
+	errs = append([]error{fmt.Errorf("gl: failed to load libGL.so, libOpenGL.so, and libGLESv2.so: ")}, errs...)
 	return errors.Join(errs...)
 }
 
@@ -73,27 +73,81 @@ func (c *defaultContext) getProcAddress(name string) (uintptr, error) {
 	return getProcAddressGL(name)
 }
 
-var glXGetProcAddress func(name string) uintptr
+var (
+	glXGetProcAddress func(name string) uintptr
+	glXLoadOnce       sync.Once
 
-func getProcAddressGL(name string) (uintptr, error) {
-	if glXGetProcAddress == nil {
+	eglGetProcAddress func(name string) uintptr
+	eglLoadOnce       sync.Once
+)
+
+func loadGLXGetProcAddress() func(string) uintptr {
+	glXLoadOnce.Do(func() {
+		if libGL == 0 {
+			return
+		}
 		if _, err := purego.Dlsym(libGL, "glXGetProcAddress"); err == nil {
 			purego.RegisterLibFunc(&glXGetProcAddress, libGL, "glXGetProcAddress")
 		} else if _, err := purego.Dlsym(libGL, "glXGetProcAddressARB"); err == nil {
 			purego.RegisterLibFunc(&glXGetProcAddress, libGL, "glXGetProcAddressARB")
 		}
-	}
-	if glXGetProcAddress == nil {
-		return 0, fmt.Errorf("gl: failed to find glXGetProcAddress or glXGetProcAddressARB in libGL.so")
+	})
+	return glXGetProcAddress
+}
+
+func loadEGLGetProcAddress() func(string) uintptr {
+	eglLoadOnce.Do(func() {
+		for _, name := range []string{"libEGL.so.1", "libEGL.so"} {
+			lib, err := purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+			if err != nil {
+				continue
+			}
+			if _, err := purego.Dlsym(lib, "eglGetProcAddress"); err == nil {
+				libEGL = lib
+				purego.RegisterLibFunc(&eglGetProcAddress, lib, "eglGetProcAddress")
+				return
+			}
+		}
+	})
+	return eglGetProcAddress
+}
+
+func preferEGLForDesktopGL() bool {
+	return os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("WAYLAND_SOCKET") != ""
+}
+
+func getProcAddressGL(name string) (uintptr, error) {
+	glxGet := loadGLXGetProcAddress()
+	if preferEGLForDesktopGL() || glxGet == nil {
+		if eglGet := loadEGLGetProcAddress(); eglGet != nil {
+			if proc := eglGet(name); proc != 0 {
+				return proc, nil
+			}
+		}
+		if libGL != 0 {
+			if proc, err := purego.Dlsym(libGL, name); err == nil && proc != 0 {
+				return proc, nil
+			}
+		}
+		if glxGet != nil {
+			if proc := glxGet(name); proc != 0 {
+				return proc, nil
+			}
+		}
+		return 0, fmt.Errorf("gl: failed to find %s via eglGetProcAddress, libGL, or glXGetProcAddress", name)
 	}
 
-	return glXGetProcAddress(name), nil
+	return glxGet(name), nil
 }
 
 func getProcAddressGLES(name string) (uintptr, error) {
-	proc, err := purego.Dlsym(libGLES, name)
-	if err != nil {
-		return 0, err
+	if proc, err := purego.Dlsym(libGLES, name); err == nil && proc != 0 {
+		return proc, nil
 	}
-	return proc, nil
+	if eglGet := loadEGLGetProcAddress(); eglGet != nil {
+		if proc := eglGet(name); proc != 0 {
+			return proc, nil
+		}
+	}
+	return 0, fmt.Errorf("gl: failed to find %s in libGLESv2 or via eglGetProcAddress", name)
 }

@@ -408,3 +408,78 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 		t.Fatalf("case 3 driver Kept() calls = %d, want %d", got, calls)
 	}
 }
+
+type trackingDisposeSurface struct {
+	disposed atomic.Int32
+}
+
+func (s *trackingDisposeSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	return driver.NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+}
+
+func (s *trackingDisposeSurface) FlipsY() bool { return false }
+
+func (s *trackingDisposeSurface) Dispose() {
+	s.disposed.Add(1)
+}
+
+func TestSurfaceDisposeSync(t *testing.T) {
+	// TestMain runs inside an open frame. Calling DisposeSync inside a frame must panic.
+	surfInFrame := &trackingDisposeSurface{}
+	sInFrame := &Surface{surface: surfInFrame}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("DisposeSync inside frame: expected panic, got none")
+			}
+		}()
+		_ = sInFrame.DisposeSync()
+	}()
+	// Clean up the surface that was queued by Dispose before DrainDisposals panicked.
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame: %v", err)
+	}
+	defer func() {
+		if err := BeginFrame(); err != nil {
+			t.Fatalf("restore BeginFrame: %v", err)
+		}
+	}()
+	if err := DrainDisposals(); err != nil {
+		t.Fatalf("DrainDisposals cleanup: %v", err)
+	}
+	if got := surfInFrame.disposed.Load(); got != 1 {
+		t.Fatalf("surfInFrame.disposed = %d, want 1", got)
+	}
+
+	// Normal disposal between frames completes synchronously without advancing Tick().
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	surf := &trackingDisposeSurface{}
+	s := &Surface{surface: surf}
+	scr := s.Screen(32, 32)
+	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame: %v", err)
+	}
+
+	tickBefore := Tick()
+	if err := s.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync: %v", err)
+	}
+	if got := surf.disposed.Load(); got != 1 {
+		t.Fatalf("after DisposeSync: surf.disposed = %d, want 1 immediately", got)
+	}
+	if got := Tick(); got != tickBefore {
+		t.Fatalf("DisposeSync advanced Tick() from %d to %d", tickBefore, got)
+	}
+
+	// Calling DisposeSync a second time is idempotent.
+	if err := s.DisposeSync(); err != nil {
+		t.Fatalf("second DisposeSync: %v", err)
+	}
+	if got := surf.disposed.Load(); got != 1 {
+		t.Fatalf("after second DisposeSync: surf.disposed = %d, want 1", got)
+	}
+}
